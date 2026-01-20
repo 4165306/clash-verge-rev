@@ -1,0 +1,104 @@
+name: Manual Build Manjaro By Tag (Temp)
+
+# 核心：手动触发，支持选择仓库中已有的任意TAG
+on:
+  workflow_dispatch:
+    inputs:
+      target_tag:
+        description: 'v2.4.4'
+        required: true
+        type: string
+
+permissions: write-all
+
+jobs:
+  build-manjaro-appimage:
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            arch: x86_64
+          - target: aarch64-unknown-linux-gnu
+            arch: aarch64
+
+    steps:
+      # 关键步骤：拉取指定TAG的代码，而非分支
+      - name: Checkout Specified TAG
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.inputs.target_tag }} # 严格基于指定TAG拉取代码
+          fetch-depth: 0
+
+      # 安装系统依赖（解决AppImage打包所有依赖问题）
+      - name: Install System Dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            patchelf fuse wget jq desktop-file-utils libgdk-pixbuf2.0-dev
+
+      # 安装Rust（指定版本，和原项目一致）
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.91.0
+          targets: ${{ matrix.target }}
+
+      # Rust缓存，加速构建
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: rust-${{ matrix.target }}-${{ github.event.inputs.target_tag }}
+
+      # 安装Node+pnpm（和原项目版本一致）
+      - name: Install Node & pnpm
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24.13.0
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      # 安装项目依赖
+      - name: Install Project Dependencies
+        run: pnpm install --frozen-lockfile
+
+      # 预构建
+      - name: Prebuild Project
+        run: pnpm run prebuild ${{ matrix.target }}
+
+      # 构建Tauri核心应用
+      - name: Build Tauri App
+        run: |
+          export NODE_OPTIONS="--max_old_space_size=4096"
+          pnpm tauri build --target ${{ matrix.target }}
+          # 打印目录，排查问题（日志可看）
+          ls -la target/${{ matrix.target }}/release/bundle/
+
+      # 修复AppImageTool运行问题（解决FUSE依赖，关键修复）
+      - name: Prepare AppImageTool
+        run: |
+          wget https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-${{ matrix.arch }}.AppImage -O appimagetool
+          chmod +x appimagetool
+          ./appimagetool --appimage-extract # 提取运行，避免直接运行报错
+
+      # 打包生成AppImage文件
+      - name: Build Manjaro AppImage
+        run: |
+          VERSION=$(echo ${{ github.event.inputs.target_tag }} | sed 's/^v//') # 从TAG提取版本号
+          APP_DIR="target/${{ matrix.target }}/release/bundle/appimage"
+          # 执行打包
+          ./squashfs-root/AppRun "$APP_DIR" "Clash.Verge_${VERSION}_${{ matrix.arch }}.AppImage"
+          # 赋予执行权限
+          chmod +x Clash.Verge_*.AppImage
+          # 验证文件
+          ls -la Clash.Verge_*.AppImage
+
+      # 上传AppImage到Artifacts（核心：直接下载，无需Release）
+      - name: Upload AppImage Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: manjaro-appimage-${{ matrix.arch }}-${{ github.event.inputs.target_tag }}
+          path: ./Clash.Verge_*.AppImage
+          retention-days: 30 # 产物保留30天，足够下载
